@@ -1,0 +1,10 @@
+naziv_stupca,datoteka,jedinica,sto_mjeri,sto_pokazuje,zasto_je_bitno
+povrat_nakon_5_dana_nakon_troska,rezultati_signali_5d.csv,"decimal (0,01 = 1%)",Povrat 5 trgovačkih dana nakon ulaza minus trošak (5 baznih bodova).,Kratkoročni financijski ishod tog jednog ulaza.,"Od ovoga se računaju prosjek, medijan i postotak točnosti."
+simbol_etf,rezultati_signali_5d.csv,tekst,Simbol ETF-a.,Gdje je signal nastao.,Različiti instrumenti mogu dati različit rezultat istog pravila.
+obitelj_signala / naziv_strategije,sve izvještaje,tekst,Grupu i točnu varijantu pravila.,Koje tehničko pravilo je testirano.,Rangiranje ima smisla samo unutar usporedivih strategija.
+razdoblje_testa,sve izvještaje,unutar_uzoroka | izvan_uzoroka,Kojem dijelu vremenske podjele pripada ulaz.,Razlika uzorka: unutar_uzoroka = ulazi prije 2016-01-01; izvan_uzoroka = ulazi od 2016-01-01 nadalje.,Visoka točnost samo unutar uzorka zahtijeva provjeru izvan uzorka.
+prosjek_povrata_nakon_5_dana,rezultati_prosjek_*,decimal,Aritmetički prosjek povrata nakon 5 dana po ulazima.,Očekivani kratkoročni povrat po signalu.,Visok prosjek uz visok postotak točnosti i dovoljan broj ulaza je jači signal.
+postotak_tocnih_ulaza,sve agregate,0–1 (ili ×100 u terminalu),Udio ulaza s pozitivnim povratom nakon 5 dana.,Koliko često strategija pogodi smjer.,Glavni kriterij sortiranja i rangiranja u svim reportima.
+broj_ulaza,sve agregate,cijeli broj,Broj pojava novog ulaza (prelaz nula u jedan).,Veličinu uzorka.,Mali uzorak = nestabilan postotak točnosti i prosjek.
+prednost_nad_referencom_svih_signala,rezultati_prosjek_5d.csv,decimal,Prosjek strategije minus prosjek svih signala u istom razdoblju.,Je li pravilo bolje od zajedničke pozadine.,Odvaja stvarnu prednost od općeg tržišnog pomaka.
+red_objasnjenja_u_csv,svi rezultati_*.csv,—,Drugi red ispod zaglavlja u svakoj datoteci.,"Za svaki stupac: što mjeri, što pokazuje, zašto je bitno.","Objašnjenje je uz podatke, bez traženja u drugom dokumentu."
