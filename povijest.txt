@@ -1,0 +1,178 @@
+POVIJEST CIJENA — better-futures
+================================
+Dokument opisuje odakle aplikacija vuče povijesne (i kvazi-povijesne) cijene,
+koje Python module/funkcije/klase sudjeluju i kako se podaci cache-aju.
+
+
+1) GLAVNI GRAF (tab „Graf”), BACKTEST, ZONA, TREND
+--------------------------------------------------
+
+Izvor: Yahoo Finance preko biblioteke yfinance.
+
+Modul:  data.py
+
+Funkcije:
+  - fetch_5m(ticker, period)
+      yf.Ticker(ticker).history(interval="5m", period=..., prepost=True, auto_adjust=True)
+      API: Yahoo Finance (nije službeni HL API).
+  - load_5m(ticker, days=5)
+      Poziva fetch_5m, drži puni 5m OHLCV u RAM cacheu (_MEMORY: dict[str, pd.DataFrame]),
+      vraća zadnjih `days` dana od zadnjeg bara.
+  - resample(df, rule)
+      Agregacija 5m → 1h / 4h (pandas resample; OHLCV pravila u OHLCV dict).
+
+Timezone:
+  - Yahoo barovi se normaliziraju u Europe/Zagreb (_to_zagreb).
+
+Default ticker: MNQ=F (data.DEFAULT_TICKER).
+
+Koristi:
+  - ui.py          → build_market(), build_fig() (candlestick Plotly)
+  - backtest_engine.py → _prepare_df() za 5m/1h/4h
+  - indicator_matrix_runner.py → matrica indikatora
+  - zones.py, trend.py (analiza na load_5m)
+
+
+2) BACKTEST — DNEVNI TIMEFRAME
+------------------------------
+
+Modul: backtest_engine.py
+
+Funkcija: _prepare_df(ticker, days, timeframe)
+  - Za timeframe "1d": direktno yf.download(ticker, start="2005-01-01", ...)
+    (zaobilazi load_5m — dugačka dnevna povijest).
+  - Za 5min/1h/4h: load_5m + resample kao gore.
+
+
+3) LEVEL 2 — DONJI GRAF (5m svijećnjaci + VWAP od 00:00 UTC)
+-------------------------------------------------------------
+
+Izvor: Hyperliquid javni API, preko ccxt (sinkrono).
+
+Modul: level2_feed.py
+
+Konstante:
+  - _CANDLE_TF = "5m"
+  - _CANDLE_MS = 5 * 60 * 1000
+  - DATA_DIR = backtesting/level2/data/  (JSONL knjige, ne OHLCV)
+
+Funkcije (povijesne cijene):
+  - fetch_ohlcv_since_midnight_utc(symbol, replay_end_ms=None)
+      ex = ccxt.hyperliquid()
+      ex.fetch_ohlcv(symbol, "5m", since=ponoc_utc, limit=500) u petlji dok ne dođe do kraja
+      Live: krajnji trenutak = now (UTC).
+      Replay: krajnji trenutak = timestamp kadra iz JSONL snimke.
+      Simbol npr. "BTC/USDC:USDC" (Hyperliquid USDC perp).
+
+  - _merge_ohlcv_rows(rows)
+      Spaja chunkove, deduplikacija po timestampu.
+
+  - vwap_from_midnight(ohlcv)
+      Kumulativni VWAP od prvog bara u seriji: sum((H+L+C)/3 * V) / sum(V).
+
+  - echarts_candle_option(symbol, ohlcv, vwap=...)
+      ECharts candlestick + linija VWAP za UI.
+
+  - attach_candles_to_feed(feed)
+      Za svaki coin u feedu povuče OHLCV, VWAP, trade_ctx (mid vs VWAP, fee panel).
+
+Cache (ne briše stare barove, samo nadopunjuje):
+  - _day_ohlc_cache: dict[symbol, {day, bars, last_fetch, replay_bucket, tf}]
+  - Osvježavanje s burze otprilike svakih _CANDLE_REFRESH_SEC (45 s) u live modu.
+
+UI vez:
+
+  - ui.py → tab Level 2 → clientside_callback na l2-feed-store
+      renderira candles_chart (ECharts).
+
+
+4) LEVEL 2 — LIVE ORDER BOOK (nije OHLCV, ali „povijest” snimke)
+-----------------------------------------------------------------
+
+Izvor live: ccxt.pro (WebSocket) — watch_order_book / fetch_order_book
+
+Modul: level2_feed.py
+
+Klasa: Level2Manager
+  - start(symbols) → pozadinski asyncio thread
+  - _async_main() → ccxtpro.hyperliquid(), watch_order_book po simbolu
+  - _on_order_book() → append_snapshot() u JSONL, snapshot_for_ui(), OFI
+
+Snimanje „povijesti” knjige (ne candlestick):
+  - append_snapshot(symbol, ob) → backtesting/level2/data/{simbol}.jsonl
+    Svaki red: ts, symbol, bids, asks (do 40 razina).
+
+Klasa: ReplayRecorder
+  - load_file(filename) → load_jsonl()
+  - feed_at(index) → rekonstrukcija UI snapshota; OHLCV replay_end_ms = ts kadra
+
+CLI: backtesting/level2/main.py
+  - snapshot → ccxt.hyperliquid().fetch_order_book (jednokratno)
+  - stream   → Level2Manager (isto kao web live)
+
+
+5) LISTA PERP SIMBOLA (HL, ne cijene)
+-------------------------------------
+
+Modul: level2_feed.py
+
+Funkcija: hyperliquid_perp_options(force=False)
+  - ccxt.hyperliquid().load_markets()
+  - Filtar: swap/linear + USDC u simbolu
+  - Cache 1 h: _markets_cache
+
+
+6) OSTALI YFINANCE IZVORI (cijene / kotacije, ne glavni graf)
+-------------------------------------------------------------
+
+market_movers.py
+  - yf.screen() — gainers/losers (regularMarketPrice, % promjena)
+  - Spremanje u market_movers.json (nije puna OHLCV povijest)
+
+screener.py
+  - yf.Ticker(sym).history(…) — 1h pre/post, dnevni barovi za ADR/ADV (EP screener)
+
+fundamentals.py
+  - yf.Ticker — info, news (bez povijesti cijena za graf)
+
+symbols.py
+  - yfinance.Search — pretraga tickera (meta, ne OHLCV)
+
+backtesting/indicators/indicators_backtest.py
+  - Samostalan skript: yfinance povlačenje za offline matricu (prices.pkl u tom folderu)
+
+
+7) ŠTO NIJE POVIJEST CIJENA
+---------------------------
+
+- level2_feed.py JSONL: snapshoti order booka (bids/asks), ne OHLCV.
+- trades.json, bank.json — vlastiti zapisi trejdova.
+- Trejdovi overlay na grafu: lokalni JSON, ne vanjski feed.
+
+
+8) PREGLED IZVORA PO UI TABU
+----------------------------
+
+  Tab Graf / Trejdovi     → data.load_5m (Yahoo 5m)
+  Tab Backtest            → data.load_5m + resample; 1d → yf.download
+  Tab Level 2 (live)      → ccxt HL fetch_ohlcv 5m + ccxt.pro order book
+  Tab Level 2 (replay)    → JSONL knjiga + ccxt HL OHLCV do ts kadra
+  Tab Screener            → yfinance (intraday + daily za filtre)
+  Top gainers/losers      → yfinance screen
+
+
+9) OVISNOSTI (requirements.txt)
+-------------------------------
+
+  yfinance   — Yahoo
+  ccxt       — Hyperliquid REST + ccxt.pro WebSocket (isti paket)
+
+
+10) SINGLETONI / PRISTUP IZ UI
+------------------------------
+
+  get_manager()  → Level2Manager  (level2_feed.py)
+  get_replay()   → ReplayRecorder (level2_feed.py)
+
+ui.py importa level2_feed i data kao gore; nema zasebnog „PriceHistory” razreda —
+logika je podijeljena po modulima iz ovog dokumenta.

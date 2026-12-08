@@ -2014,12 +2014,35 @@ clientside_callback(
             chart.setOption(data.chart, true);
             const cmount = document.getElementById('l2-candle-' + sid);
             if (cmount && data.candles_chart) {
+                if (!cmount._l2CandleHoverBound) {
+                    cmount._l2CandleHoverBound = true;
+                    cmount.addEventListener('mouseenter', function() {
+                        cmount._l2CandleHover = true;
+                    });
+                    cmount.addEventListener('mouseleave', function() {
+                        cmount._l2CandleHover = false;
+                        if (cmount._pendingCandles && cmount._echartsInstance) {
+                            cmount._echartsInstance.setOption(cmount._pendingCandles, true);
+                            cmount._pendingCandles = null;
+                        }
+                    });
+                }
                 let candle = cmount._echartsInstance;
                 if (!candle) {
                     candle = echarts.init(cmount, null, {renderer: 'canvas'});
                     cmount._echartsInstance = candle;
                 }
-                candle.setOption(data.candles_chart, true);
+                const xs = data.candles_chart.xAxis && data.candles_chart.xAxis.data;
+                const ls = xs && xs.length ? xs.length + ':' + xs[xs.length - 1] : '0';
+                if (cmount._l2CandleSig !== ls) {
+                    if (cmount._l2CandleHover) {
+                        cmount._pendingCandles = data.candles_chart;
+                    } else {
+                        candle.setOption(data.candles_chart, true);
+                        cmount._pendingCandles = null;
+                    }
+                    cmount._l2CandleSig = ls;
+                }
             }
             const book = document.getElementById('l2-book-' + sid);
             if (book && data.book_rows && data.book_rows.length) {
