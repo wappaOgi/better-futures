@@ -8,3 +8,4 @@ hurst
 scikit-learn
 matplotlib
 ccxt
+TA-Lib

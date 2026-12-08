@@ -6,5 +6,9 @@ trades.json
 bank.json
 market_movers.json
 backtesting/level2/data/*.jsonl
+backtesting/mean_reversion/data/*.csv
+backtesting/mean_reversion/data/report.html
+backtesting/mean_reversion/data/report_walk_forward.html
+backtesting/mean_reversion/data/reports/
 .DS_Store
 openrouter.env
