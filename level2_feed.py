@@ -32,6 +32,9 @@ _CANDLE_MS = 5 * 60 * 1000
 _CANDLE_REFRESH_SEC = 45.0
 _OFI_WINDOW_SEC = 10.0
 _day_ohlc_cache: dict[str, dict[str, Any]] = {}
+# Hyperliquid perp (referentno): taker 0,045 % po strani; ulaz+izlaz taker = 2×0,045 % = 0,09 %
+HYPERLIQUID_TAKER_FEE_PCT = 0.045
+HYPERLIQUID_MAKER_FEE_PCT = 0.0225
 
 
 def symbol_file_key(symbol: str) -> str:
@@ -564,6 +567,50 @@ def echarts_candle_option(
     }
 
 
+def _last_vwap(vwap_line: list[float | None]) -> float | None:
+    for v in reversed(vwap_line):
+        if v is not None:
+            return float(v)
+    return None
+
+
+def trade_context_for_mid(mid: float | None, vwap_line: list[float | None]) -> dict[str, Any]:
+    """Udaljenost mida od dnevnog VWAP-a vs taker + taker (2× fee)."""
+    vwap = _last_vwap(vwap_line)
+    if mid is None or vwap is None or vwap <= 0:
+        return {
+            "ok": False,
+            "taker_fee_pct": HYPERLIQUID_TAKER_FEE_PCT,
+            "taker_x2_pct": HYPERLIQUID_TAKER_FEE_PCT * 2,
+        }
+
+    dist_pct = (float(mid) - vwap) / vwap * 100.0
+    rt = HYPERLIQUID_TAKER_FEE_PCT * 2  # 0,09 % ukupno ulaz + izlaz kao taker
+    if float(mid) < vwap:
+        edge_pct = (vwap - float(mid)) / float(mid) * 100.0
+        side = "long"
+    elif float(mid) > vwap:
+        edge_pct = (float(mid) - vwap) / float(mid) * 100.0
+        side = "short"
+    else:
+        edge_pct = 0.0
+        side = "flat"
+
+    return {
+        "ok": True,
+        "vwap": vwap,
+        "mid": float(mid),
+        "dist_vwap_pct": dist_pct,
+        "edge_to_vwap_pct": edge_pct,
+        "side": side,
+        "taker_fee_pct": HYPERLIQUID_TAKER_FEE_PCT,
+        "maker_fee_pct": HYPERLIQUID_MAKER_FEE_PCT,
+        "taker_x2_pct": rt,
+        "covers_fees": edge_pct >= rt and side != "flat",
+        "net_edge_pct": edge_pct - rt if side != "flat" else -rt,
+    }
+
+
 def attach_candles_to_feed(feed: dict[str, Any]) -> dict[str, Any]:
     coins = feed.get("coins") or {}
     if not coins:
@@ -577,6 +624,7 @@ def attach_candles_to_feed(feed: dict[str, Any]) -> dict[str, Any]:
         ohlcv = fetch_ohlcv_since_midnight_utc(sym, replay_end_ms=replay_end)
         vwap_line = vwap_from_midnight(ohlcv)
         snap["candles_chart"] = echarts_candle_option(sym, ohlcv, vwap=vwap_line)
+        snap["trade_ctx"] = trade_context_for_mid(snap.get("mid"), vwap_line)
         enriched[sym] = snap
     out = dict(feed)
     out["coins"] = enriched

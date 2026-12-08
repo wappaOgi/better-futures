@@ -768,7 +768,13 @@ def l2_widget_grid(symbols: list[str]):
             html.Div(
                 className="l2-widget card",
                 children=[
-                    html.Div(id=f"l2-chart-{sid}", className="l2-chart-mount"),
+                    html.Div(
+                        className="l2-chart-wrap",
+                        children=[
+                            html.Div(id=f"l2-chart-{sid}", className="l2-chart-mount"),
+                            html.Div(id=f"l2-trade-{sid}", className="l2-trade-panel"),
+                        ],
+                    ),
                     html.Div(id=f"l2-book-{sid}", className="l2-book-table"),
                     html.Div(id=f"l2-candle-{sid}", className="l2-candle-mount"),
                 ],
@@ -2029,6 +2035,33 @@ clientside_callback(
                 }
                 h += '</tbody></table>';
                 book.innerHTML = h;
+            }
+            const trade = document.getElementById('l2-trade-' + sid);
+            if (trade && data.trade_ctx) {
+                const c = data.trade_ctx;
+                const pct = (x) => (x == null || x !== x) ? '—' : x.toFixed(3).replace('.', ',') + '%';
+                const px = (x) => (x == null) ? '—' : (x >= 1000 ? x.toFixed(2) : x.toFixed(4));
+                if (!c.ok) {
+                    trade.innerHTML = '<div class="l2-trade-panel__title">Fee / VWAP</div>' +
+                        '<div>Taker ' + pct(c.taker_fee_pct) + '</div>' +
+                        '<div>Taker+Taker ' + pct(c.taker_x2_pct) + '</div>' +
+                        '<div class="l2-trade-panel__muted">VWAP N/A</div>';
+                } else {
+                    const sign = c.dist_vwap_pct >= 0 ? '+' : '';
+                    const hint = c.covers_fees
+                        ? '<div class="l2-trade-panel__ok">' + c.side + ' → VWAP pokriva fee</div>'
+                        : '<div class="l2-trade-panel__warn">ispod taker+taker</div>';
+                    trade.innerHTML =
+                        '<div class="l2-trade-panel__title">Taker / VWAP</div>' +
+                        '<div>Taker <b>' + pct(c.taker_fee_pct) + '</b></div>' +
+                        '<div>Taker+Taker <b>' + pct(c.taker_x2_pct) + '</b></div>' +
+                        '<hr class="l2-trade-panel__hr"/>' +
+                        '<div>VWAP <span>' + px(c.vwap) + '</span></div>' +
+                        '<div>Mid vs VWAP <b>' + sign + pct(c.dist_vwap_pct) + '</b></div>' +
+                        '<div>Prostor do VWAP <b>' + pct(c.edge_to_vwap_pct) + '</b></div>' +
+                        '<div>Net (edge−fee) <b>' + pct(c.net_edge_pct) + '</b></div>' +
+                        hint;
+                }
             }
         }
         if (keys.length && !window._l2ResizeBound) {
