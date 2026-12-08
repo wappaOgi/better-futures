@@ -27,10 +27,11 @@ _MARKETS_TTL_SEC = 3600.0
 _manager: "Level2Manager | None" = None
 _replay: "ReplayRecorder | None" = None
 _markets_cache: tuple[float, list[dict[str, str]]] | None = None
-_candle_cache: dict[tuple[str, str], tuple[float, list[list[float]]]] = {}
-_CANDLE_TTL_SEC = 25.0
-_CANDLE_BARS = 60
-_CANDLE_TF = "1m"
+_CANDLE_TF = "5m"
+_CANDLE_MS = 5 * 60 * 1000
+_CANDLE_REFRESH_SEC = 45.0
+_OFI_WINDOW_SEC = 10.0
+_day_ohlc_cache: dict[str, dict[str, Any]] = {}
 
 
 def symbol_file_key(symbol: str) -> str:
@@ -84,11 +85,14 @@ def price_centered_depth(
     mid = (best_bid_p + best_ask_p) / 2.0
     spread = best_ask_p - best_bid_p
 
+    # Kumulativa od inside prema dubljini: na best bid/ask = samo top size,
+    # dalje od mida raste (bid lijevo niže cijene, ask desno više).
+    total_bid = sum(float(s) for _, s in bids)
+    cum = total_bid
     bid_pts: list[list[float]] = []
-    cum = 0.0
     for price, size in reversed(bids):
-        cum += float(size)
         bid_pts.append([float(price), cum])
+        cum -= float(size)
 
     ask_pts: list[list[float]] = []
     cum = 0.0
@@ -112,9 +116,50 @@ def price_centered_depth(
         "best_ask_p": best_ask_p,
         "best_bid_sz": best_bid_sz,
         "best_ask_sz": best_ask_sz,
-        "bid_cum": bid_pts[-1][1],
-        "ask_cum": ask_pts[0][1],
+        "bid_cum": best_bid_sz,
+        "ask_cum": best_ask_sz,
         "spread": spread,
+    }
+
+
+def ofi_best_level_event(
+    prev_bid_p: float,
+    prev_bid_q: float,
+    prev_ask_p: float,
+    prev_ask_q: float,
+    bid_p: float,
+    bid_q: float,
+    ask_p: float,
+    ask_q: float,
+) -> float:
+    """Δ kupaca − Δ prodavača na best bid/ask (Cont et al., best quote)."""
+    if bid_p > prev_bid_p:
+        d_bid = bid_q
+    elif bid_p == prev_bid_p:
+        d_bid = bid_q - prev_bid_q
+    else:
+        d_bid = -prev_bid_q
+
+    if ask_p < prev_ask_p:
+        d_ask = ask_q
+    elif ask_p == prev_ask_p:
+        d_ask = ask_q - prev_ask_q
+    else:
+        d_ask = -prev_ask_q
+
+    return d_bid - d_ask
+
+
+def _ofi_metrics_from_events(events: list[tuple[float, float]]) -> dict[str, float]:
+    """events: [(e, avg_top_size), ...]"""
+    if not events:
+        return {"ofi": 0.0, "ofi_norm": 0.0, "ofi_n": 0.0}
+    ofi = sum(e for e, _ in events)
+    avg_q = sum(q for _, q in events) / len(events)
+    return {
+        "ofi": ofi,
+        "ofi_norm": (ofi / avg_q) if avg_q > 0 else 0.0,
+        "ofi_n": float(len(events)),
     }
 
 
@@ -124,6 +169,8 @@ def echarts_depth_option(
     asks: list[list[float]],
     *,
     ts: str | None = None,
+    ofi: float | None = None,
+    ofi_norm: float | None = None,
 ) -> dict[str, Any]:
     short = symbol.replace("/USDC:USDC", "")
     meta = price_centered_depth(bids, asks)
@@ -201,7 +248,25 @@ def echarts_depth_option(
                     "fontSize": 10,
                 },
             },
-        ],
+        ]
+        + (
+            [
+                {
+                    "type": "text",
+                    "right": "4%",
+                    "bottom": 4,
+                    "style": {
+                        "text": f"OFI₁₀ₛ {ofi:,.4g}  norm {ofi_norm:+.3f}",
+                        "fill": "#ffc857" if ofi_norm and ofi_norm > 0 else "#7eb8ff",
+                        "fontSize": 10,
+                        "fontWeight": 600,
+                        "align": "right",
+                    },
+                }
+            ]
+            if ofi is not None and ofi_norm is not None
+            else []
+        ),
         "xAxis": {
             "type": "value",
             "min": meta["xmin"],
@@ -309,40 +374,115 @@ def _ts_to_ms(ts: str) -> int | None:
         return None
 
 
-def fetch_candles_last_hour(symbol: str, *, end_ms: int | None = None) -> list[list[float]]:
-    """Zadnjih 60×1m svijećnjaka (1 sat). end_ms = završetak prozora (replay)."""
-    bucket = str(end_ms // 60_000) if end_ms is not None else "live"
-    key = (symbol, bucket)
-    now = time.time()
-    cached = _candle_cache.get(key)
-    if cached and now - cached[0] < _CANDLE_TTL_SEC:
-        return cached[1]
+def _utc_midnight_ms(when_ms: int | None = None) -> int:
+    ms = int(when_ms if when_ms is not None else time.time() * 1000)
+    dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    mid = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(mid.timestamp() * 1000)
+
+
+def _utc_day_key(when_ms: int | None = None) -> str:
+    ms = int(when_ms if when_ms is not None else time.time() * 1000)
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _merge_ohlcv_rows(rows: list[list[float]]) -> list[list[float]]:
+    by_ts: dict[int, list[float]] = {}
+    for row in rows:
+        if not row:
+            continue
+        by_ts[int(row[0])] = row
+    return [by_ts[k] for k in sorted(by_ts)]
+
+
+def fetch_ohlcv_since_midnight_utc(
+    symbol: str,
+    *,
+    replay_end_ms: int | None = None,
+) -> list[list[float]]:
+    """5m svijećnjaci od 00:00 UTC; cache raste i ne skraćuje prozor."""
+    live = replay_end_ms is None
+    end_ms = int(replay_end_ms if replay_end_ms is not None else time.time() * 1000)
+    day = _utc_day_key(end_ms)
+    midnight = _utc_midnight_ms(end_ms)
+    cache = _day_ohlc_cache.setdefault(
+        symbol, {"day": None, "bars": [], "last_fetch": 0.0, "replay_bucket": None, "tf": None}
+    )
+    if cache.get("tf") != _CANDLE_TF:
+        cache["bars"] = []
+        cache["tf"] = _CANDLE_TF
+
+    replay_bucket = None if live else end_ms // _CANDLE_MS
+    if cache["bars"] and cache.get("day") == day:
+        if live and time.time() - float(cache.get("last_fetch") or 0) < _CANDLE_REFRESH_SEC:
+            return list(cache["bars"])
+        if not live and cache.get("replay_bucket") == replay_bucket:
+            return list(cache["bars"])
 
     import ccxt
 
-    ex = ccxt.hyperliquid()
+    if cache.get("day") != day:
+        cache["bars"] = []
+    bars: list[list[float]] = list(cache["bars"])
+    since = midnight if not bars else int(bars[-1][0]) + _CANDLE_MS
+    if since > end_ms:
+        cache["last_fetch"] = time.time()
+        cache["day"] = day
+        cache["replay_bucket"] = replay_bucket
+        return bars
+
     try:
-        if end_ms is not None:
-            since = end_ms - _CANDLE_BARS * 60_000
-            rows = ex.fetch_ohlcv(symbol, _CANDLE_TF, since=since, limit=_CANDLE_BARS)
-            rows = [r for r in rows if r[0] <= end_ms][-_CANDLE_BARS:]
-        else:
-            rows = ex.fetch_ohlcv(symbol, _CANDLE_TF, limit=_CANDLE_BARS)
+        ex = ccxt.hyperliquid()
+        while since <= end_ms:
+            chunk = ex.fetch_ohlcv(symbol, _CANDLE_TF, since=since, limit=500)
+            if not chunk:
+                break
+            bars = _merge_ohlcv_rows(bars + chunk)
+            since = int(chunk[-1][0]) + _CANDLE_MS
+            if len(chunk) < 500:
+                break
+        bars = [r for r in bars if int(r[0]) >= midnight and int(r[0]) <= end_ms]
     except Exception as exc:
         print(f"[L2] ohlcv {symbol}: {exc}", flush=True)
-        rows = []
+        if not bars:
+            bars = list(cache["bars"])
 
-    _candle_cache[key] = (now, rows)
-    return rows
+    cache["bars"] = bars
+    cache["day"] = day
+    cache["replay_bucket"] = replay_bucket
+    cache["last_fetch"] = time.time()
+    return list(bars)
 
 
-def echarts_candle_option(symbol: str, ohlcv: list[list[float]]) -> dict[str, Any]:
+def vwap_from_midnight(ohlcv: list[list[float]]) -> list[float | None]:
+    """Kumulativni VWAP od prvog bara (00:00 UTC danas) — tipična cijena × volumen."""
+    cum_pv = 0.0
+    cum_v = 0.0
+    out: list[float | None] = []
+    for row in ohlcv:
+        if len(row) < 6:
+            out.append(None)
+            continue
+        h, lo, c, v = float(row[2]), float(row[3]), float(row[4]), float(row[5])
+        tp = (h + lo + c) / 3.0
+        cum_pv += tp * v
+        cum_v += v
+        out.append(cum_pv / cum_v if cum_v > 0 else None)
+    return out
+
+
+def echarts_candle_option(
+    symbol: str,
+    ohlcv: list[list[float]],
+    *,
+    vwap: list[float | None] | None = None,
+) -> dict[str, Any]:
     short = symbol.replace("/USDC:USDC", "")
     if not ohlcv:
         return {
             "backgroundColor": "#0b0d0e",
             "title": {
-                "text": f"{short} · 1h 1m — nema podataka",
+                "text": f"{short} · 5m od 00:00 UTC — nema podataka",
                 "left": "center",
                 "textStyle": {"color": "#808191", "fontSize": 11},
             },
@@ -353,17 +493,51 @@ def echarts_candle_option(symbol: str, ohlcv: list[list[float]]) -> dict[str, An
     for row in ohlcv:
         t_ms, o, h, lo, c = row[0], float(row[1]), float(row[2]), float(row[3]), float(row[4])
         dt = datetime.fromtimestamp(t_ms / 1000, tz=timezone.utc)
-        labels.append(dt.strftime("%H:%M"))
+        labels.append(dt.strftime("%d %H:%M"))
         series_data.append([o, c, lo, h])
+
+    vwap_vals = vwap if vwap is not None else vwap_from_midnight(ohlcv)
+    vwap_data: list[float | None] = list(vwap_vals)
+    n = len(labels)
+    label_step = max(1, n // 8)
+
+    series: list[dict[str, Any]] = [
+        {
+            "name": short,
+            "type": "candlestick",
+            "data": series_data,
+            "itemStyle": {
+                "color": "#c5ff4a",
+                "color0": "#ff5c5c",
+                "borderColor": "#c5ff4a",
+                "borderColor0": "#ff5c5c",
+            },
+        },
+        {
+            "name": "VWAP 00:00 UTC",
+            "type": "line",
+            "data": vwap_data,
+            "symbol": "none",
+            "lineStyle": {"width": 1.5, "color": "#4fc3f7"},
+            "smooth": False,
+            "connectNulls": True,
+            "z": 3,
+        },
+    ]
 
     return {
         "backgroundColor": "#0b0d0e",
         "title": {
-            "text": f"{short} · zadnjih 1h (1m)",
+            "text": f"{short} · 5m od 00:00 UTC · VWAP",
             "left": "center",
             "textStyle": {"color": "#808191", "fontSize": 11, "fontWeight": 400},
         },
         "animation": False,
+        "legend": {
+            "data": ["VWAP 00:00 UTC"],
+            "top": 18,
+            "textStyle": {"color": "#808191", "fontSize": 9},
+        },
         "tooltip": {
             "trigger": "axis",
             "axisPointer": {"type": "cross"},
@@ -371,13 +545,13 @@ def echarts_candle_option(symbol: str, ohlcv: list[list[float]]) -> dict[str, An
             "borderColor": "#2a2d31",
             "textStyle": {"color": "#e8e9ec", "fontSize": 11},
         },
-        "grid": {"left": 44, "right": 16, "top": 36, "bottom": 24},
+        "grid": {"left": 44, "right": 16, "top": 40, "bottom": 28},
         "xAxis": {
             "type": "category",
             "data": labels,
             "boundaryGap": True,
             "axisLine": {"lineStyle": {"color": "#2a2d31"}},
-            "axisLabel": {"color": "#808191", "fontSize": 9, "interval": 9},
+            "axisLabel": {"color": "#808191", "fontSize": 9, "interval": label_step - 1},
             "splitLine": {"show": False},
         },
         "yAxis": {
@@ -386,19 +560,7 @@ def echarts_candle_option(symbol: str, ohlcv: list[list[float]]) -> dict[str, An
             "splitLine": {"lineStyle": {"color": "#1e2124"}},
             "axisLabel": {"color": "#808191", "fontSize": 9},
         },
-        "series": [
-            {
-                "name": short,
-                "type": "candlestick",
-                "data": series_data,
-                "itemStyle": {
-                    "color": "#c5ff4a",
-                    "color0": "#ff5c5c",
-                    "borderColor": "#c5ff4a",
-                    "borderColor0": "#ff5c5c",
-                },
-            }
-        ],
+        "series": series,
     }
 
 
@@ -409,13 +571,46 @@ def attach_candles_to_feed(feed: dict[str, Any]) -> dict[str, Any]:
     enriched: dict[str, Any] = {}
     for sym, snap in coins.items():
         snap = dict(snap)
-        end_ms = _ts_to_ms(snap.get("ts") or "") if feed.get("mode") == "replay" else None
-        ohlcv = fetch_candles_last_hour(sym, end_ms=end_ms)
-        snap["candles_chart"] = echarts_candle_option(sym, ohlcv)
+        replay_end = None
+        if feed.get("mode") == "replay":
+            replay_end = _ts_to_ms(snap.get("ts") or "")
+        ohlcv = fetch_ohlcv_since_midnight_utc(sym, replay_end_ms=replay_end)
+        vwap_line = vwap_from_midnight(ohlcv)
+        snap["candles_chart"] = echarts_candle_option(sym, ohlcv, vwap=vwap_line)
         enriched[sym] = snap
     out = dict(feed)
     out["coins"] = enriched
     return out
+
+
+def _ofi_from_book_rows(prev: dict[str, Any], curr: dict[str, Any]) -> tuple[float, float]:
+    pb, pa = (prev.get("bids") or [None])[0], (prev.get("asks") or [None])[0]
+    cb, ca = (curr.get("bids") or [None])[0], (curr.get("asks") or [None])[0]
+    if not pb or not pa or not cb or not ca:
+        return 0.0, 0.0
+    e = ofi_best_level_event(
+        float(pb[0]), float(pb[1]), float(pa[0]), float(pa[1]),
+        float(cb[0]), float(cb[1]), float(ca[0]), float(ca[1]),
+    )
+    avg_q = (float(cb[1]) + float(ca[1])) / 2.0
+    return e, avg_q
+
+
+def ofi_metrics_replay_rows(rows: list[dict[str, Any]], index: int) -> dict[str, float]:
+    if index < 1 or not rows:
+        return {"ofi": 0.0, "ofi_norm": 0.0, "ofi_n": 0.0}
+    t_end = _ts_to_ms(rows[index].get("ts") or "") or 0
+    if not t_end:
+        return {"ofi": 0.0, "ofi_norm": 0.0, "ofi_n": 0.0}
+    cutoff = t_end - int(_OFI_WINDOW_SEC * 1000)
+    events: list[tuple[float, float]] = []
+    for j in range(1, index + 1):
+        t_j = _ts_to_ms(rows[j].get("ts") or "") or 0
+        if t_j < cutoff:
+            continue
+        e, avg_q = _ofi_from_book_rows(rows[j - 1], rows[j])
+        events.append((e, avg_q))
+    return _ofi_metrics_from_events(events)
 
 
 def snapshot_for_ui(
@@ -423,21 +618,33 @@ def snapshot_for_ui(
     ob: dict[str, Any],
     *,
     ts: str | None = None,
+    ofi_metrics: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     bids = ob.get("bids") or []
     asks = ob.get("asks") or []
     ts = ts or datetime.now(timezone.utc).isoformat()
     meta = price_centered_depth(bids, asks)
+    om = ofi_metrics or {}
     return {
         "symbol": symbol,
         "ts": ts,
         "bids_top": bids[:5],
         "asks_top": asks[:5],
-        "chart": echarts_depth_option(symbol, bids, asks, ts=ts),
+        "chart": echarts_depth_option(
+            symbol,
+            bids,
+            asks,
+            ts=ts,
+            ofi=om.get("ofi"),
+            ofi_norm=om.get("ofi_norm"),
+        ),
         "best_bid": bids[0] if bids else None,
         "best_ask": asks[0] if asks else None,
         "mid": meta.get("mid") if meta else None,
         "book_rows": _book_table_rows(bids, asks, n=8),
+        "ofi": om.get("ofi", 0.0),
+        "ofi_norm": om.get("ofi_norm", 0.0),
+        "ofi_n": om.get("ofi_n", 0.0),
     }
 
 
@@ -551,8 +758,18 @@ class ReplayRecorder:
         i = max(0, min(int(index), len(self._rows) - 1))
         row = self._rows[i]
         sym = row.get("symbol") or "?"
-        snap = row_to_ui_snap(row)
-        print(f"[L2 replay] {sym}  #{i + 1}/{len(self._rows)}  ts={snap.get('ts')}", flush=True)
+        om = ofi_metrics_replay_rows(self._rows, i)
+        snap = snapshot_for_ui(
+            sym,
+            {"bids": row.get("bids") or [], "asks": row.get("asks") or []},
+            ts=row.get("ts"),
+            ofi_metrics=om,
+        )
+        print(
+            f"[L2 replay] {sym}  #{i + 1}/{len(self._rows)}  "
+            f"OFI={om.get('ofi', 0):.4g} norm={om.get('ofi_norm', 0):+.3f}  ts={snap.get('ts')}",
+            flush=True,
+        )
         feed = {
             "running": False,
             "mode": "replay",
@@ -576,6 +793,8 @@ class Level2Manager:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_ev: threading.Event = threading.Event()
         self._last_console: dict[str, tuple] = {}
+        self._ofi_prev: dict[str, tuple[float, float, float, float]] = {}
+        self._ofi_log: dict[str, list[tuple[float, float, float]]] = {}
 
     @property
     def running(self) -> bool:
@@ -608,6 +827,8 @@ class Level2Manager:
         with self._lock:
             self._symbols = symbols
             self._latest = {}
+        self._ofi_prev = {}
+        self._ofi_log = {s: [] for s in symbols}
         self._running = True
         self._thread = threading.Thread(target=self._thread_main, args=(symbols,), daemon=True)
         self._thread.start()
@@ -627,15 +848,38 @@ class Level2Manager:
         with self._lock:
             self._latest[symbol] = payload
 
+    def _update_ofi(self, symbol: str, bids: list, asks: list) -> dict[str, float]:
+        if not bids or not asks:
+            return {"ofi": 0.0, "ofi_norm": 0.0, "ofi_n": 0.0}
+        bp, bq = float(bids[0][0]), float(bids[0][1])
+        ap, aq = float(asks[0][0]), float(asks[0][1])
+        now = time.time()
+        prev = self._ofi_prev.get(symbol)
+        log = self._ofi_log.setdefault(symbol, [])
+        if prev is not None:
+            e = ofi_best_level_event(prev[0], prev[1], prev[2], prev[3], bp, bq, ap, aq)
+            log.append((now, e, (bq + aq) / 2.0))
+        self._ofi_prev[symbol] = (bp, bq, ap, aq)
+        cutoff = now - _OFI_WINDOW_SEC
+        self._ofi_log[symbol] = [row for row in log if row[0] >= cutoff]
+        events = [(e, q) for t, e, q in self._ofi_log[symbol]]
+        return _ofi_metrics_from_events(events)
+
     def _on_order_book(self, symbol: str, ob: dict[str, Any]) -> None:
         append_snapshot(symbol, ob)
-        ui = snapshot_for_ui(symbol, ob)
+        bids, asks = ob.get("bids") or [], ob.get("asks") or []
+        om = self._update_ofi(symbol, bids, asks)
+        ui = snapshot_for_ui(symbol, ob, ofi_metrics=om)
         self._set_latest(symbol, ui)
-        key = (ui.get("best_bid"), ui.get("best_ask"))
+        key = (ui.get("best_bid"), ui.get("best_ask"), ui.get("ofi_norm"))
         if self._last_console.get(symbol) != key:
             self._last_console[symbol] = key
             bb, ba = ui.get("best_bid"), ui.get("best_ask")
-            print(f"[L2] {symbol}  bid={bb}  ask={ba}  ts={ui['ts']}", flush=True)
+            print(
+                f"[L2] {symbol}  bid={bb}  ask={ba}  "
+                f"OFI10s={ui.get('ofi'):.4g} norm={ui.get('ofi_norm'):+.3f}  ts={ui['ts']}",
+                flush=True,
+            )
 
     def _thread_main(self, symbols: list[str]) -> None:
         loop = asyncio.new_event_loop()

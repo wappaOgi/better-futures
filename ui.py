@@ -1100,8 +1100,8 @@ app.layout = html.Div(
                                     html.Div(className="card", children=[
                                         html.H3("Hyperliquid L2 (ccxt.pro)", className="card__title"),
                                         html.P(
-                                            "Live order book; snimka u backtesting/level2/data/*.jsonl. "
-                                            "ECharts dubina; bid/ask u konzoli servera.",
+                                            "L2 dubina + OFI₁₀ₛ (norm po prosj. top size). "
+                                            "Donji graf: 5m od 00:00 UTC + VWAP istog dana.",
                                             className="text-muted",
                                             style={"marginBottom": "12px", "fontSize": "13px"},
                                         ),
