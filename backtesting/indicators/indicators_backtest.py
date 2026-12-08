@@ -3,13 +3,14 @@ Masovni test tehničkih signala (long entry) na ETF-ovima — forward return nak
 
 Instalacija:  pip install yfinance pandas numpy
 Pokretanje:   python backtesting/indicators/indicators_backtest.py
-              python backtesting/indicators/indicators_backtest.py SPY QQQ TLT GLD
+              python backtesting/indicators/indicators_backtest.py 5m
+              python backtesting/indicators/indicators_backtest.py 5m SPY QQQ
 
 Metodologija testa:
   - Na svakom baru se računa pozicija 0/1 (signali kao prije).
   - "Pojava signala" = prelaz 0 → 1 (novi ulaz / buy), ne svaki dan dok je uvjet istinit.
-  - Za svaki ulaz: forward povrat sljedećih FWD_BARS dana = Close[t+FWD] / Close[t] - 1
-    (ulaz na close t, izlaz procjene na close t+FWD; bez intraday izvršenja).
+  - Za svaki ulaz: forward povrat (dnevno: 5 trgovačkih dana; 5m: sljedećih 6 barova)
+    = Close[t+h] / Close[t] - 1 (ulaz na close bara ulaza; bez intraday izvršenja).
   - Po svakom (family, strategy) agregira se prosjek, medijan, postotak točnih ulaza, broj signala,
     odvojeno unutar uzorka (do SPLIT) i izvan uzorka (nakon).
 
@@ -32,23 +33,62 @@ DEFAULT_TICKERS = [
     "GLD",
     "XLE", "XLF", "XLK", "XLV", "XLU",
 ]
-TICKERS = sys.argv[1:] or DEFAULT_TICKERS
-START = "2005-01-01"
-SPLIT = pd.Timestamp("2016-01-01")
-COST_BPS = 5
-WARMUP = 250
-FWD_BARS = 5
-TOP_N = 20
-MIN_POSTOTAK_TOCNOSTI = 0.60
-CACHE = os.path.join(os.path.dirname(__file__), "prices.pkl")
+_cli = list(sys.argv[1:])
+TIMEFRAME = "1d"
+OUT_TAG = ""
+if _cli and _cli[0].lower() in ("5m", "5min"):
+    TIMEFRAME = "5m"
+    OUT_TAG = "_5m"
+    _cli = _cli[1:]
+TICKERS = _cli or DEFAULT_TICKERS
 
-# Interni ključevi razdoblja (samo u kodu); u CSV-u su puni nazivi.
-PERIOD_UNUTAR = "unutar_uzoroka"
-PERIOD_IZVAN = "izvan_uzoroka"
+START = "2005-01-01"
+YF_5M_PERIOD = "60d"  # Yahoo Finance: 5m samo unutar zadnjih ~60 dana
+SPLIT = pd.Timestamp("2016-01-01")
 SPLIT_OPIS = (
     f"Razlika uzorka: unutar_uzoroka = ulazi prije {SPLIT.date()}; "
     f"izvan_uzoroka = ulazi od {SPLIT.date()} nadalje."
 )
+COST_BPS = 5
+WARMUP = 300 if TIMEFRAME == "5m" else 250
+FWD_BARS = 5
+FWD_BARS_5M = 6
+TOP_N = 20
+
+
+def forward_horizon_bars() -> int:
+    """Broj barova unaprijed: dnevno 5 dana; 5m = sljedećih 6 petominutnih barova."""
+    return FWD_BARS_5M if TIMEFRAME == "5m" else FWD_BARS
+
+
+def fwd_horizon_stem() -> str:
+    """Sufiks u nazivima stupaca CSV (nakon_5_dana | nakon_6_barova)."""
+    return "nakon_6_barova" if TIMEFRAME == "5m" else "nakon_5_dana"
+
+
+def fwd_horizon_opis() -> str:
+    if TIMEFRAME == "5m":
+        return f"sljedećih {FWD_BARS_5M} petominutnih barova (close ulaza naspram close +{FWD_BARS_5M} bar)"
+    return f"{FWD_BARS} trgovačkih dana (close istog broja kalendarskih sesija unaprijed)"
+MIN_POSTOTAK_TOCNOSTI = 0.60
+CACHE = os.path.join(
+    os.path.dirname(__file__),
+    "prices_5m.pkl" if TIMEFRAME == "5m" else "prices.pkl",
+)
+
+
+def configure_split(split_ts: pd.Timestamp) -> None:
+    """Ažurira globalni SPLIT / SPLIT_OPIS (dnevno 2016-01-01; 5m = sredina dostupne povijesti)."""
+    global SPLIT, SPLIT_OPIS
+    SPLIT = split_ts
+    SPLIT_OPIS = (
+        f"Razlika uzorka: unutar_uzoroka = ulazi prije {SPLIT}; "
+        f"izvan_uzoroka = ulazi od {SPLIT} nadalje."
+    )
+
+# Interni ključevi razdoblja (samo u kodu); u CSV-u su puni nazivi.
+PERIOD_UNUTAR = "unutar_uzoroka"
+PERIOD_IZVAN = "izvan_uzoroka"
 
 RAZDOBLJE_ZA_DATUM = {
     True: PERIOD_UNUTAR,
@@ -63,10 +103,11 @@ def _sufix_razdoblja(period_key: str) -> str:
 def wide_metric_label(metric_key: str, period_key: str) -> str:
     """Puno ime stupca u širokom izvještaju po strategiji."""
     suf = _sufix_razdoblja(period_key)
+    stem = fwd_horizon_stem()
     labels = {
-        "mean_5d": "prosjek_povrata_nakon_5_dana",
-        "median_5d": "medijan_povrata_nakon_5_dana",
-        "std_5d": "rasprsnost_povrata_nakon_5_dana",
+        "mean_5d": f"prosjek_povrata_{stem}",
+        "median_5d": f"medijan_povrata_{stem}",
+        "std_5d": f"rasprsnost_povrata_{stem}",
         "win_rate": "postotak_tocnih_ulaza",
         "n_signals": "broj_ulaza",
         "baseline_mean_all_signals": "referenca_prosjek_povrata_svih_signala",
@@ -76,8 +117,20 @@ def wide_metric_label(metric_key: str, period_key: str) -> str:
     return f"{base}_{suf}"
 
 
+def export_column_names() -> dict[str, str]:
+    stem = fwd_horizon_stem()
+    return {
+        "mean_5d": f"prosjek_povrata_{stem}",
+        "median_5d": f"medijan_povrata_{stem}",
+        "std_5d": f"rasprsnost_povrata_{stem}",
+        "fwd_ret_5d": f"povrat_{stem}_nakon_troska",
+    }
+
+
 def opis_stupca(naziv: str) -> str:
     """Drugi red CSV-a: što mjeri, što pokazuje, zašto je bitno."""
+    stem = fwd_horizon_stem()
+    hz = fwd_horizon_opis()
     unutar = (
         f"unutar uzorka (ulazi prije {SPLIT.date()}) — procjena na povijesnim podacima "
         "na kojima su parametri bile vidljive"
@@ -112,16 +165,15 @@ def opis_stupca(naziv: str) -> str:
             "Pokazuje: je li rezultat iz razvoja ili provjere. "
             "Bitno: visoka točnost samo unutar uzorka može značiti preprilagođavanje."
         ),
-        "povrat_nakon_5_dana_nakon_troska": (
-            f"Mjeri: relativnu promjenu cijene {FWD_BARS} trgovačkih dana nakon ulaza "
-            f"(zatvaranje ulaza naspram zatvaranja {FWD_BARS} dana kasnije), umanjenu za "
-            f"približni trošak ulaza ({COST_BPS} baznih bodova). "
+        f"povrat_{stem}_nakon_troska": (
+            f"Mjeri: relativnu promjenu cijene za horizont {hz}, "
+            f"umanjenu za približni trošak ulaza ({COST_BPS} baznih bodova). "
             "Pokazuje: je li kratkoročno išlo u korist signala. "
             "Bitno: osnovna ovisna varijabla za prosjek, medijan i postotak točnosti."
         ),
         "postotak_tocnih_ulaza_cijele_strategije_u_razdoblju": (
-            "Mjeri: udio ulaza te strategije u istom razdoblju s pozitivnim "
-            "povratom nakon 5 dana. "
+            f"Mjeri: udio ulaza te strategije u istom razdoblju s pozitivnim "
+            f"povratom na horizontu ({hz}). "
             "Pokazuje: koliko je često strategija bila u pravu u tom razdoblju. "
             "Bitno: po ovom stupcu su poredani pojedinačni ulazi u datoteci signala."
         ),
@@ -131,24 +183,25 @@ def opis_stupca(naziv: str) -> str:
             "Pokazuje: relativnu kvalitetu unutar istog razdoblja. "
             "Bitno: brza usporedba strategija ili obitelji bez ručnog sortiranja."
         ),
-        "prosjek_povrata_nakon_5_dana": (
-            f"Mjeri: aritmetički prosjek povrata {FWD_BARS} dana nakon ulaza "
+        f"prosjek_povrata_{stem}": (
+            f"Mjeri: aritmetički prosjek povrata ({hz}) "
             "za strategiju u razdoblju iz stupca razdoblje_testa. "
             "Pokazuje: očekivani kratkoročni ishod po signalu. "
             "Bitno: usporedba strategija; uz mali broj_ulaza prosjek je nepouzdan."
         ),
-        "medijan_povrata_nakon_5_dana": (
-            "Mjeri: središnji povrat nakon 5 dana za strategiju u tom razdoblju_testa. "
+        f"medijan_povrata_{stem}": (
+            f"Mjeri: središnji povrat ({hz}) za strategiju u tom razdoblju_testa. "
             "Pokazuje: tipičan ishod bez utjecaja ekstremnih outliera. "
             "Bitno: ako je medijan puno ispod prosjeka, rijetki veliki dobici vuku prosjek."
         ),
-        "rasprsnost_povrata_nakon_5_dana": (
-            "Mjeri: rasprsnost (standardna devijacija) povrata nakon 5 dana u tom razdoblju. "
+        f"rasprsnost_povrata_{stem}": (
+            f"Mjeri: rasprsnost (standardna devijacija) povrata ({hz}) u tom razdoblju. "
             "Pokazuje: koliko se ishodi signala razbacuju. "
             "Bitno: visoka rasprsnost znači nepredvidiv rezultat po ulazu."
         ),
         "postotak_tocnih_ulaza": (
-            "Mjeri: udio ulaza s pozitivnim povratom nakon 5 dana (0–1, npr. 0,64 = 64%) "
+            f"Mjeri: udio ulaza s pozitivnim povratom na horizontu ({hz}), "
+            "vrijednost 0–1 (npr. 0,64 = 64%) "
             "za strategiju u razdoblju iz stupca razdoblje_testa. "
             "Pokazuje: koliko često strategija pogodi smjer u kratkom roku. "
             "Bitno: primarni kriterij rangiranja u svim izvještajima."
@@ -159,12 +212,12 @@ def opis_stupca(naziv: str) -> str:
             "Bitno: premalo ulaza čini postotak točnosti i prosjek vrlo nestabilnima."
         ),
         "referenca_prosjek_povrata_svih_signala": (
-            "Mjeri: prosjek povrata nakon 5 dana preko svih strategija i ETF-ova u istom razdoblju_testa. "
+            f"Mjeri: prosjek povrata ({hz}) preko svih strategija i ETF-ova u istom razdoblju_testa. "
             "Pokazuje: grubu pozadinsku referencu bez odabira pravila. "
             "Bitno: kontekst — je li strategija bolja od nasumičnog uzimanja bilo kojeg signala."
         ),
         "prednost_nad_referencom_svih_signala": (
-            "Mjeri: prosjek_povrata_nakon_5_dana strategije minus referenca svih signala u istom razdoblju. "
+            f"Mjeri: prosjek_povrata_{stem} strategije minus referenca svih signala u istom razdoblju. "
             "Pokazuje: koliko strategija nadmašuje zajednički bazen. "
             "Bitno: pozitivna vrijednost = prednost nad prosjekom cijelog testa."
         ),
@@ -184,23 +237,23 @@ def opis_stupca(naziv: str) -> str:
 
     rz = razdoblje_tekst(suf)
     templates = {
-        "prosjek_povrata_nakon_5_dana": (
-            f"Mjeri: aritmetički prosjek povrata nakon 5 dana po svim ulazima strategije ({rz}). "
+        f"prosjek_povrata_{stem}": (
+            f"Mjeri: aritmetički prosjek povrata ({hz}) po svim ulazima strategije ({rz}). "
             "Pokazuje: očekivani kratkoročni ishod po signalu. "
             "Bitno: usporedba strategija; uz mali broj ulaza prosjek je nepouzdan."
         ),
-        "medijan_povrata_nakon_5_dana": (
-            f"Mjeri: središnji povrat nakon 5 dana ({rz}). "
+        f"medijan_povrata_{stem}": (
+            f"Mjeri: središnji povrat ({hz}) ({rz}). "
             "Pokazuje: tipičan ishod bez utjecaja ekstremnih outliera. "
             "Bitno: ako je medijan puno ispod prosjeka, rijetki veliki dobici vuku prosjek."
         ),
-        "rasprsnost_povrata_nakon_5_dana": (
-            f"Mjeri: rasprsnost (standardna devijacija) povrata nakon 5 dana ({rz}). "
+        f"rasprsnost_povrata_{stem}": (
+            f"Mjeri: rasprsnost (standardna devijacija) povrata ({hz}) ({rz}). "
             "Pokazuje: koliko se ishodi signala razbacuju. "
             "Bitno: visoka rasprsnost znači nepredvidiv rezultat po ulazu."
         ),
         "postotak_tocnih_ulaza": (
-            f"Mjeri: udio ulaza s pozitivnim povratom nakon 5 dana ({rz}), "
+            f"Mjeri: udio ulaza s pozitivnim povratom na horizontu ({hz}) ({rz}), "
             "vrijednost 0–1 (npr. 0,64 = 64%). "
             "Pokazuje: koliko često strategija pogodi smjer u kratkom roku. "
             "Bitno: primarni kriterij rangiranja u svim izvještajima."
@@ -211,7 +264,7 @@ def opis_stupca(naziv: str) -> str:
             "Bitno: premalo ulaza (< ~20) čini postotak točnosti i prosjek vrlo nestabilnima."
         ),
         "referenca_prosjek_povrata_svih_signala": (
-            f"Mjeri: prosjek povrata nakon 5 dana preko svih strategija i svih ETF-ova ({rz}). "
+            f"Mjeri: prosjek povrata ({hz}) preko svih strategija i svih ETF-ova ({rz}). "
             "Pokazuje: grubu pozadinsku referencu bez odabira pravila. "
             "Bitno: kontekst — je li strategija bolja od nasumičnog uzimanja bilo kojeg signala."
         ),
@@ -248,13 +301,13 @@ def export_csv_s_objasnjenjem_stupaca(df: pd.DataFrame, path: str) -> None:
 
 def metric_legend_rows() -> list[dict]:
     """Pregled svih stupaca: naziv, datoteka, što mjeri, zašto je bitno."""
-    fb = FWD_BARS
+    stem = fwd_horizon_stem()
     rows = [
         {
-            "naziv_stupca": "povrat_nakon_5_dana_nakon_troska",
-            "datoteka": "rezultati_signali_5d.csv",
+            "naziv_stupca": f"povrat_{stem}_nakon_troska",
+            "datoteka": f"rezultati_signali_5d{OUT_TAG}.csv",
             "jedinica": "decimal (0,01 = 1%)",
-            "sto_mjeri": f"Povrat {fb} trgovačkih dana nakon ulaza minus trošak ({COST_BPS} baznih bodova).",
+            "sto_mjeri": f"Povrat ({fwd_horizon_opis()}) nakon ulaza minus trošak ({COST_BPS} baznih bodova).",
             "sto_pokazuje": "Kratkoročni financijski ishod tog jednog ulaza.",
             "zasto_je_bitno": "Od ovoga se računaju prosjek, medijan i postotak točnosti.",
         },
@@ -283,10 +336,10 @@ def metric_legend_rows() -> list[dict]:
             "zasto_je_bitno": "Visoka točnost samo unutar uzorka zahtijeva provjeru izvan uzorka.",
         },
         {
-            "naziv_stupca": "prosjek_povrata_nakon_5_dana",
+            "naziv_stupca": f"prosjek_povrata_{stem}",
             "datoteka": "rezultati_prosjek_*",
             "jedinica": "decimal",
-            "sto_mjeri": f"Aritmetički prosjek povrata nakon {fb} dana po ulazima.",
+            "sto_mjeri": f"Aritmetički prosjek povrata ({fwd_horizon_opis()}) po ulazima.",
             "sto_pokazuje": "Očekivani kratkoročni povrat po signalu.",
             "zasto_je_bitno": "Visok prosjek uz visok postotak točnosti i dovoljan broj ulaza je jači signal.",
         },
@@ -294,7 +347,7 @@ def metric_legend_rows() -> list[dict]:
             "naziv_stupca": "postotak_tocnih_ulaza",
             "datoteka": "sve agregate",
             "jedinica": "0–1 (ili ×100 u terminalu)",
-            "sto_mjeri": "Udio ulaza s pozitivnim povratom nakon 5 dana.",
+            "sto_mjeri": f"Udio ulaza s pozitivnim povratom ({fwd_horizon_opis()}).",
             "sto_pokazuje": "Koliko često strategija pogodi smjer.",
             "zasto_je_bitno": "Glavni kriterij sortiranja i rangiranja u svim reportima.",
         },
@@ -328,7 +381,7 @@ def metric_legend_rows() -> list[dict]:
 
 def print_metric_legend():
     print("=" * 72)
-    print(f"LEGENDA STUPACA (test povrata nakon {FWD_BARS} trgovačkih dana)")
+    print(f"LEGENDA STUPACA (forward horizont: {fwd_horizon_opis()})")
     print("=" * 72)
     for row in metric_legend_rows():
         print(f"  {row['naziv_stupca']}")
@@ -342,26 +395,70 @@ def print_metric_legend():
     print("=" * 72)
 
 
-def write_metric_legend_csv(out_dir: str):
-    path = os.path.join(out_dir, "metrike_legenda.csv")
+def write_metric_legend_csv(out_dir: str, tag: str = ""):
+    path = os.path.join(out_dir, f"metrike_legenda{tag}.csv")
     pd.DataFrame(metric_legend_rows()).to_csv(path, index=False)
     return path
 
 
+def _ensure_naive_index(df: pd.DataFrame) -> pd.DataFrame:
+    if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None:
+        df = df.copy()
+        df.index = df.index.tz_convert("America/New_York").tz_localize(None)
+    return df
+
+
 def load_data():
     if os.path.exists(CACHE):
-        return pd.read_pickle(CACHE)
+        data = pd.read_pickle(CACHE)
+        if TIMEFRAME == "5m":
+            for t, df in data.items():
+                print(f"{t}: {len(df)} barova (5m), {df.index.min()} — {df.index.max()}")
+        return data
     data = {}
-    for t in TICKERS:
-        df = yf.download(
-            t, start=START, auto_adjust=True, progress=False, multi_level_index=False,
-        )
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        data[t] = df[["High", "Low", "Close"]].dropna()
-        print(f"{t}: {len(data[t])} dana")
+    if TIMEFRAME == "5m":
+        for t in TICKERS:
+            df = yf.Ticker(t).history(
+                interval="5m",
+                period=YF_5M_PERIOD,
+                prepost=True,
+                auto_adjust=True,
+            )
+            if df is None or df.empty:
+                print(f"{t}: nema 5m podataka — preskočeno")
+                continue
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            df = _ensure_naive_index(df)
+            data[t] = df[["High", "Low", "Close"]].dropna()
+            print(
+                f"{t}: {len(data[t])} barova (5m), "
+                f"{data[t].index.min()} — {data[t].index.max()}"
+            )
+    else:
+        for t in TICKERS:
+            df = yf.download(
+                t, start=START, auto_adjust=True, progress=False, multi_level_index=False,
+            )
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            data[t] = df[["High", "Low", "Close"]].dropna()
+            print(f"{t}: {len(data[t])} dana")
+    if not data:
+        raise RuntimeError("Nema učitanih podataka — provjeri tikere ili Yahoo ograničenja.")
     pd.to_pickle(data, CACHE)
     return data
+
+
+def compute_split_timestamp(data: dict[str, pd.DataFrame]) -> pd.Timestamp:
+    if TIMEFRAME != "5m":
+        return pd.Timestamp("2016-01-01")
+    mins, maxs = [], []
+    for df in data.values():
+        mins.append(df.index.min())
+        maxs.append(df.index.max())
+    t0, t1 = min(mins), max(maxs)
+    return pd.Timestamp(t0 + (t1 - t0) / 2)
 
 
 def sma(x, n):
@@ -447,6 +544,7 @@ def entry_events(pos: pd.Series) -> pd.Series:
 
 
 def forward_return(close: pd.Series, bars: int) -> pd.Series:
+    """Dnevni test: bars kasnije na istom vremenskom okviru (1 bar = 1 dan)."""
     return close.shift(-bars) / close - 1.0
 
 
@@ -455,7 +553,7 @@ def rank_wide_by_win_rate(wide: pd.DataFrame) -> pd.DataFrame:
     out = wide.copy()
     col_wr_unutar = f"postotak_tocnih_ulaza_{PERIOD_UNUTAR}"
     col_wr_izvan = f"postotak_tocnih_ulaza_{PERIOD_IZVAN}"
-    col_mean_unutar = f"prosjek_povrata_nakon_5_dana_{PERIOD_UNUTAR}"
+    col_mean_unutar = f"prosjek_povrata_{fwd_horizon_stem()}_{PERIOD_UNUTAR}"
     col_rank_unutar = f"rang_po_postotku_tocnosti_{PERIOD_UNUTAR}"
     col_rank_izvan = f"rang_po_postotku_tocnosti_{PERIOD_IZVAN}"
 
@@ -488,14 +586,15 @@ def sort_events_by_strategy_accuracy(events: pd.DataFrame, agg: pd.DataFrame) ->
 
 
 def rename_long_aggregate(agg: pd.DataFrame) -> pd.DataFrame:
+    names = export_column_names()
     return agg.rename(
         columns={
             "family": "obitelj_signala",
             "strategy": "naziv_strategije",
             "period": "razdoblje_testa",
-            "mean_5d": "prosjek_povrata_nakon_5_dana",
-            "median_5d": "medijan_povrata_nakon_5_dana",
-            "std_5d": "rasprsnost_povrata_nakon_5_dana",
+            "mean_5d": names["mean_5d"],
+            "median_5d": names["median_5d"],
+            "std_5d": names["std_5d"],
             "win_rate": "postotak_tocnih_ulaza",
             "n_signals": "broj_ulaza",
             "baseline_mean_all_signals": "referenca_prosjek_povrata_svih_signala",
@@ -506,6 +605,7 @@ def rename_long_aggregate(agg: pd.DataFrame) -> pd.DataFrame:
 
 
 def rename_events_for_export(events: pd.DataFrame) -> pd.DataFrame:
+    names = export_column_names()
     return events.rename(
         columns={
             "ticker": "simbol_etf",
@@ -513,7 +613,7 @@ def rename_events_for_export(events: pd.DataFrame) -> pd.DataFrame:
             "strategy": "naziv_strategije",
             "date": "datum_ulaza",
             "period": "razdoblje_testa",
-            "fwd_ret_5d": "povrat_nakon_5_dana_nakon_troska",
+            "fwd_ret_5d": names["fwd_ret_5d"],
         },
     )
 
@@ -570,15 +670,21 @@ def filter_by_min_accuracy(
     return events_f, agg_f, agg_wide
 
 
-def collect_signal_returns(df: pd.DataFrame, pos: pd.Series, cost: float, fwd_bars: int) -> pd.Series:
+def collect_signal_returns(
+    df: pd.DataFrame,
+    pos: pd.Series,
+    cost: float,
+    fwd_bars: int,
+) -> pd.Series:
     close = df["Close"]
     pos = pos.reindex(close.index).fillna(0.0)
     entry = entry_events(pos)
     fwd = forward_return(close, fwd_bars)
-    if len(close) <= WARMUP + fwd_bars:
+    min_len = WARMUP + fwd_bars
+    if len(close) <= min_len:
         return pd.Series(dtype=float)
-    in_window = close.index[WARMUP:-fwd_bars]
-    valid = entry & fwd.notna() & entry.index.isin(in_window)
+    warmup_cut = close.index[WARMUP]
+    valid = entry & fwd.notna() & (close.index >= warmup_cut)
     if not valid.any():
         return pd.Series(dtype=float)
     return fwd[valid] - cost
@@ -586,13 +692,21 @@ def collect_signal_returns(df: pd.DataFrame, pos: pd.Series, cost: float, fwd_ba
 
 def main():
     data = load_data()
+    configure_split(compute_split_timestamp(data))
     cost = COST_BPS / 1e4
     out_dir = os.path.dirname(__file__)
     rows = []
+    fwd_steps = forward_horizon_bars()
+    if TIMEFRAME == "5m":
+        print(
+            f"\n=== 5-minutni test (Yahoo max period={YF_5M_PERIOD}) ===\n"
+            f"Signali na 5m barovima; forward = {fwd_horizon_opis()}. "
+            f"Podjela uzorka: sredina dostupnog raspona.\n"
+        )
 
     for ticker, df in data.items():
         for fam, name, pos in signals(df):
-            rets = collect_signal_returns(df, pos, cost, FWD_BARS)
+            rets = collect_signal_returns(df, pos, cost, fwd_steps)
             for dt, r in rets.items():
                 rows.append({
                     "ticker": ticker,
@@ -609,7 +723,7 @@ def main():
         print("Nema događaja — provjeri podatke ili WARMUP.")
         return
 
-    legend_path = write_metric_legend_csv(out_dir)
+    legend_path = write_metric_legend_csv(out_dir, tag=OUT_TAG)
     print_metric_legend()
 
     agg = (
@@ -651,7 +765,7 @@ def main():
     )
     export_csv_s_objasnjenjem_stupaca(
         rename_long_aggregate(agg_ranked),
-        os.path.join(out_dir, "rezultati_prosjek_5d_po_periodu.csv"),
+        os.path.join(out_dir, f"rezultati_prosjek_5d_po_periodu{OUT_TAG}.csv"),
     )
 
     events_sorted = sort_events_by_strategy_accuracy(events, agg)
@@ -661,14 +775,14 @@ def main():
     )
     export_csv_s_objasnjenjem_stupaca(
         events_export,
-        os.path.join(out_dir, "rezultati_signali_5d.csv"),
+        os.path.join(out_dir, f"rezultati_signali_5d{OUT_TAG}.csv"),
     )
 
     wide = pivot_to_display_wide(agg_wide)
     wide = rank_wide_by_win_rate(wide)
     export_csv_s_objasnjenjem_stupaca(
         wide,
-        os.path.join(out_dir, "rezultati_prosjek_5d.csv"),
+        os.path.join(out_dir, f"rezultati_prosjek_5d{OUT_TAG}.csv"),
     )
 
     by_family = events.groupby(["family", "period"], as_index=False).agg(
@@ -683,12 +797,13 @@ def main():
     by_family = by_family.sort_values(["period", "win_rate", "mean_5d"], ascending=[True, False, False])
     export_csv_s_objasnjenjem_stupaca(
         rename_long_aggregate(by_family),
-        os.path.join(out_dir, "rezultati_prosjek_obitelj_5d.csv"),
+        os.path.join(out_dir, f"rezultati_prosjek_obitelj_5d{OUT_TAG}.csv"),
     )
 
     pd.set_option("display.width", 220)
+    tf_label = "5-minutni bar" if TIMEFRAME == "5m" else "dnevni bar"
     print(
-        f"\nTest: povrat nakon {FWD_BARS} trgovačkih dana od novog ulaza "
+        f"\nTest ({tf_label}): forward {fwd_horizon_opis()} od novog ulaza "
         f"(prelaz pozicije nula → jedan). Trošak ulaza: {COST_BPS} baznih bodova."
     )
     print(f"Ukupno ulaza: {len(events):,}  |  Različitih strategija: {events.groupby(['family','strategy']).ngroups}")
@@ -696,11 +811,11 @@ def main():
 
     col_rank_unutar = f"rang_po_postotku_tocnosti_{PERIOD_UNUTAR}"
     col_wr_unutar = f"postotak_tocnih_ulaza_{PERIOD_UNUTAR}"
-    col_mean_unutar = f"prosjek_povrata_nakon_5_dana_{PERIOD_UNUTAR}"
+    col_mean_unutar = f"prosjek_povrata_{fwd_horizon_stem()}_{PERIOD_UNUTAR}"
     col_n_unutar = f"broj_ulaza_{PERIOD_UNUTAR}"
     col_rank_izvan = f"rang_po_postotku_tocnosti_{PERIOD_IZVAN}"
     col_wr_izvan = f"postotak_tocnih_ulaza_{PERIOD_IZVAN}"
-    col_mean_izvan = f"prosjek_povrata_nakon_5_dana_{PERIOD_IZVAN}"
+    col_mean_izvan = f"prosjek_povrata_{fwd_horizon_stem()}_{PERIOD_IZVAN}"
     col_n_izvan = f"broj_ulaza_{PERIOD_IZVAN}"
 
     cols = [c for c in [
@@ -708,7 +823,7 @@ def main():
         col_rank_izvan, col_wr_izvan, col_mean_izvan, col_n_izvan,
     ] if c in wide.columns]
     show = wide[cols].head(TOP_N).copy()
-    for c in [x for x in show.columns if "postotak_tocnih_ulaza" in x or "prosjek_povrata" in x]:
+    for c in [x for x in show.columns if "postotak_tocnih_ulaza" in x or "prosjek_povrata_" in x]:
         show[c] = show[c] * 100
     print(f"=== Prvih {TOP_N} strategija po postotku točnih ulaza (unutar uzorka) ===")
     print(show.round(2).astype(str).replace("nan", "—").to_string())
@@ -730,10 +845,10 @@ def main():
 
     print(
         f"\nCSV (red 2 = objašnjenje ispod svakog stupca): "
-        f"{out_dir}/rezultati_signali_5d.csv, "
-        f"{out_dir}/rezultati_prosjek_5d.csv, "
-        f"{out_dir}/rezultati_prosjek_obitelj_5d.csv, "
-        f"{out_dir}/rezultati_prosjek_5d_po_periodu.csv, "
+        f"{out_dir}/rezultati_signali_5d{OUT_TAG}.csv, "
+        f"{out_dir}/rezultati_prosjek_5d{OUT_TAG}.csv, "
+        f"{out_dir}/rezultati_prosjek_obitelj_5d{OUT_TAG}.csv, "
+        f"{out_dir}/rezultati_prosjek_5d_po_periodu{OUT_TAG}.csv, "
         f"{legend_path}"
     )
     print(

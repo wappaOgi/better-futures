@@ -34,7 +34,7 @@ STAT_KEYS = [
 def discover_strategies() -> list[dict]:
     opts = []
     for path in sorted(STRATEGIES_DIR.glob("*.py")):
-        if path.stem.startswith("_"):
+        if path.stem.startswith("_") or path.stem == "indicator_signal":
             continue
         cls = _load_strategy(path.stem)
         label = getattr(cls, "label", None) or (cls.__doc__ or path.stem).strip().split("\n")[0][:60]
@@ -61,6 +61,20 @@ def _prepare_df(ticker: str, days: int, timeframe: str):
         return resample(df5, "1h")
     if timeframe == "4h":
         return resample(df5, "4h")
+    if timeframe in ("1d", "1D", "daily"):
+        import yfinance as yf
+        raw = yf.download(
+            ticker, start="2005-01-01", auto_adjust=True, progress=False, multi_level_index=False,
+        )
+        if raw is None or raw.empty:
+            raise ValueError(f"Nema dnevnih podataka za {ticker}")
+        if isinstance(raw.columns, pd.MultiIndex):
+            raw.columns = raw.columns.get_level_values(0)
+        if "Open" not in raw.columns:
+            raw["Open"] = raw["Close"].shift(1)
+        if "Volume" not in raw.columns:
+            raw["Volume"] = 1.0
+        return raw[["Open", "High", "Low", "Close", "Volume"]].dropna()
     return df5
 
 

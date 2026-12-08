@@ -10,6 +10,13 @@ from atr import PERIOD as ATR_PERIOD, last as last_atr, series as atr_series, su
 from data import DEFAULT_TICKER, load_5m, resample
 from symbols import FAVORITE_TICKERS, ticker_options
 from backtest_engine import discover_strategies, equity_figure, run_backtest, stats_cards
+from indicator_matrix_runner import (
+    detail_equity_figure,
+    heatmap_figure,
+    run_matrix,
+    run_single,
+    summary_bars_figure,
+)
 
 STRATEGY_OPTS = discover_strategies()
 from sessions import LABELS as SESSION_LABELS, STYLE as SESSION_STYLE, compute_session_vwap, overlays as session_overlays
@@ -29,6 +36,15 @@ from market_movers import (
     save_comment,
     symbol_history,
     trading_day_key,
+)
+from level2_feed import (
+    DEFAULT_SYMBOLS,
+    SYMBOL_OPTS,
+    get_manager,
+    get_replay,
+    hyperliquid_perp_options,
+    list_recordings,
+    symbol_file_key,
 )
 from fundamentals import analyze_fundamentals, fetch_ticker_news
 from algo.hurst import MIN_SERIES as HURST_MIN_BARS, analyze_ohlc
@@ -744,7 +760,27 @@ CONFIG = {
 ITEM = {"marginRight": "12px", "display": "inline-block"}
 
 
-app = Dash(__name__)
+def l2_widget_grid(symbols: list[str]):
+    widgets = []
+    for sym in symbols:
+        sid = symbol_file_key(sym)
+        widgets.append(
+            html.Div(
+                className="l2-widget card",
+                children=[
+                    html.Div(id=f"l2-chart-{sid}", className="l2-chart-mount"),
+                    html.Div(id=f"l2-book-{sid}", className="l2-book-table"),
+                    html.Div(id=f"l2-candle-{sid}", className="l2-candle-mount"),
+                ],
+            )
+        )
+    return html.Div(className="l2-grid", children=widgets) if widgets else html.Div()
+
+
+app = Dash(
+    __name__,
+    external_scripts=["https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"],
+)
 app.layout = html.Div(
     className="app-shell",
     children=[
@@ -970,6 +1006,7 @@ app.layout = html.Div(
                                 {"label": "5 min", "value": "5min"},
                                 {"label": "1 h", "value": "1h"},
                                 {"label": "4 h", "value": "4h"},
+                                {"label": "Dnevni", "value": "1d"},
                             ],
                         ),
                         html.Div(className="toolbar__group", children=[
@@ -990,10 +1027,423 @@ app.layout = html.Div(
                         dcc.Graph(id="bt-chart", figure=empty_fig("Backtest rezultat")),
                     ]),
                 ]),
+                html.Div(className="card", children=[
+                    html.H3("Matrica indikatora (Backtesting.py)", className="card__title"),
+                    html.P(
+                        "Isti signali kao u indicators_backtest: long na 0→1, "
+                        "5m drži 6 barova, dnevno 5 dana. ETF univerzum iz testa.",
+                        className="text-muted",
+                        style={"fontSize": "13px", "marginBottom": "8px"},
+                    ),
+                    html.Div(className="toolbar", children=[
+                        dcc.Checklist(
+                            id="bt-mx-tf",
+                            options=[
+                                {"label": "5 min", "value": "5min"},
+                                {"label": "Dnevni", "value": "1d"},
+                            ],
+                            value=["5min", "1d"],
+                            labelStyle=ITEM,
+                            style={"display": "flex", "gap": "12px"},
+                        ),
+                        html.Button(
+                            "Pokreni matricu (svi ETF × indikatori)",
+                            id="bt-mx-run",
+                            n_clicks=0,
+                            className="btn btn--primary",
+                        ),
+                    ]),
+                    html.Div(id="bt-mx-status", className="badge-row",
+                             children=html.Span("Klikni za heatmap točnosti.", className="text-muted")),
+                    dcc.Store(id="bt-mx-store", data=[]),
+                    html.Div(className="chart-wrap", children=[
+                        dcc.Graph(id="bt-mx-heatmap", figure=empty_fig("Heatmap indikator × ETF")),
+                    ]),
+                    html.Div(className="chart-wrap", children=[
+                        dcc.Graph(id="bt-mx-bars", figure=empty_fig("Prosjek po obitelji")),
+                    ]),
+                    html.Div(className="toolbar", children=[
+                        dcc.Dropdown(
+                            id="bt-mx-detail",
+                            placeholder="Detalj: odaberi kombinaciju…",
+                            clearable=True,
+                            style={"minWidth": "420px"},
+                        ),
+                    ]),
+                    html.Div(className="chart-wrap", children=[
+                        dcc.Graph(id="bt-mx-detail-chart", figure=empty_fig("Equity + tradeovi")),
+                    ]),
+                ]),
             ]),
+            dcc.Tab(
+                label="Level 2",
+                value="Level2",
+                className="tab",
+                selected_className="tab tab--selected",
+                children=[
+                    dcc.Store(id="l2-feed-store", data={"running": False, "coins": {}}),
+                    dcc.Store(id="l2-render-tick", data=0),
+                    dcc.Store(id="l2-replay-meta", data={"playing": False}),
+                    dcc.Interval(id="l2-interval", interval=800, n_intervals=0, disabled=True),
+                    dcc.Interval(id="l2-replay-interval", interval=400, n_intervals=0, disabled=True),
+                    dcc.Tabs(
+                        id="l2-mode-tabs",
+                        value="l2-live",
+                        className="custom-tabs",
+                        children=[
+                            dcc.Tab(
+                                label="Live",
+                                value="l2-live",
+                                className="tab",
+                                selected_className="tab tab--selected",
+                                children=[
+                                    html.Div(className="card", children=[
+                                        html.H3("Hyperliquid L2 (ccxt.pro)", className="card__title"),
+                                        html.P(
+                                            "Live order book; snimka u backtesting/level2/data/*.jsonl. "
+                                            "ECharts dubina; bid/ask u konzoli servera.",
+                                            className="text-muted",
+                                            style={"marginBottom": "12px", "fontSize": "13px"},
+                                        ),
+                                        html.Div(
+                                            className="toolbar",
+                                            style={"flexWrap": "wrap", "gap": "8px"},
+                                            children=[
+                                                dcc.Dropdown(
+                                                    id="l2-symbols",
+                                                    options=SYMBOL_OPTS,
+                                                    value=DEFAULT_SYMBOLS[:2],
+                                                    multi=True,
+                                                    searchable=True,
+                                                    placeholder="Perp simboli (pretraži)…",
+                                                    style={"minWidth": "360px"},
+                                                ),
+                                                html.Button(
+                                                    "Učitaj sve perp parove",
+                                                    id="l2-load-markets",
+                                                    n_clicks=0,
+                                                    className="btn btn--secondary",
+                                                ),
+                                                html.Button(
+                                                    "Pokreni L2",
+                                                    id="l2-start",
+                                                    n_clicks=0,
+                                                    className="btn btn--primary",
+                                                ),
+                                                html.Button(
+                                                    "Zaustavi",
+                                                    id="l2-stop",
+                                                    n_clicks=0,
+                                                    className="btn btn--danger",
+                                                ),
+                                            ],
+                                        ),
+                                        html.Div(id="l2-status", className="badge-row", children=[
+                                            html.Span(
+                                                "Učitaj listu perpova ili odaberi coine → Pokreni L2.",
+                                                className="text-muted",
+                                            ),
+                                        ]),
+                                    ]),
+                                ],
+                            ),
+                            dcc.Tab(
+                                label="Replay JSONL",
+                                value="l2-replay",
+                                className="tab",
+                                selected_className="tab tab--selected",
+                                children=[
+                                    html.Div(className="card", children=[
+                                        html.H3("Replay snimke", className="card__title"),
+                                        html.P(
+                                            "Pregled spremljenih L2 snapshotova bez WebSocketa. "
+                                            "Koristi slider ili Play za animaciju; konzola ispisuje frame.",
+                                            className="text-muted",
+                                            style={"marginBottom": "12px", "fontSize": "13px"},
+                                        ),
+                                        html.Div(
+                                            className="toolbar",
+                                            style={"flexWrap": "wrap", "gap": "8px"},
+                                            children=[
+                                                dcc.Dropdown(
+                                                    id="l2-replay-file",
+                                                    options=[],
+                                                    placeholder="JSONL snimka…",
+                                                    clearable=True,
+                                                    style={"minWidth": "360px"},
+                                                ),
+                                                html.Button(
+                                                    "Osvježi listu",
+                                                    id="l2-replay-refresh",
+                                                    n_clicks=0,
+                                                    className="btn btn--secondary",
+                                                ),
+                                                html.Button(
+                                                    "Učitaj snimku",
+                                                    id="l2-replay-load",
+                                                    n_clicks=0,
+                                                    className="btn btn--primary",
+                                                ),
+                                                html.Button(
+                                                    "Play",
+                                                    id="l2-replay-play",
+                                                    n_clicks=0,
+                                                    className="btn btn--secondary",
+                                                ),
+                                                html.Button(
+                                                    "Pause",
+                                                    id="l2-replay-pause",
+                                                    n_clicks=0,
+                                                    className="btn btn--ghost",
+                                                ),
+                                            ],
+                                        ),
+                                        dcc.Slider(
+                                            id="l2-replay-slider",
+                                            min=0,
+                                            max=0,
+                                            step=1,
+                                            value=0,
+                                            marks=None,
+                                            tooltip={"placement": "bottom", "always_visible": True},
+                                            disabled=True,
+                                        ),
+                                        html.Div(id="l2-replay-status", className="badge-row", children=[
+                                            html.Span("Odaberi JSONL iz backtesting/level2/data/.", className="text-muted"),
+                                        ]),
+                                    ]),
+                                ],
+                            ),
+                        ],
+                    ),
+                    html.Div(id="l2-widgets", children=html.Div()),
+                ],
+            ),
         ]),
     ],
 )
+
+
+@app.callback(
+    Output("l2-interval", "disabled"),
+    Output("l2-widgets", "children"),
+    Output("l2-status", "children"),
+    Output("l2-feed-store", "data", allow_duplicate=True),
+    Output("l2-replay-interval", "disabled", allow_duplicate=True),
+    Output("l2-replay-meta", "data", allow_duplicate=True),
+    Input("l2-start", "n_clicks"),
+    Input("l2-stop", "n_clicks"),
+    State("l2-symbols", "value"),
+    prevent_initial_call=True,
+)
+def l2_control(start_clicks, stop_clicks, symbols):
+    mgr = get_manager()
+    idle_replay = {"playing": False}
+    if ctx.triggered_id == "l2-stop":
+        mgr.stop()
+        return (
+            True,
+            html.Div(),
+            html.Span("L2 zaustavljen.", className="text-muted"),
+            {"running": False, "coins": {}},
+            True,
+            idle_replay,
+        )
+    syms = [s for s in (symbols or []) if s]
+    if not syms:
+        return (
+            True,
+            no_update,
+            html.Span("Odaberi barem jedan simbol.", className="text-negative"),
+            no_update,
+            no_update,
+            no_update,
+        )
+    try:
+        mgr.start(syms)
+        st = html.Span(
+            f"Live: {', '.join(s.replace('/USDC:USDC', '') for s in syms)} "
+            f"→ JSONL u backtesting/level2/data/",
+            className="text-positive",
+        )
+        return (
+            False,
+            l2_widget_grid(syms),
+            st,
+            mgr.get_feed(),
+            True,
+            idle_replay,
+        )
+    except Exception as e:
+        return (
+            True,
+            html.Div(),
+            html.Span(str(e), className="text-negative"),
+            no_update,
+            True,
+            idle_replay,
+        )
+
+
+@app.callback(
+    Output("l2-symbols", "options"),
+    Output("l2-status", "children", allow_duplicate=True),
+    Input("l2-load-markets", "n_clicks"),
+    prevent_initial_call=True,
+)
+def l2_load_market_options(n):
+    if not n:
+        return no_update, no_update
+    try:
+        opts = hyperliquid_perp_options(force=True)
+        return opts, html.Span(f"Učitano {len(opts)} Hyperliquid perp parova.", className="text-positive")
+    except Exception as e:
+        return no_update, html.Span(str(e), className="text-negative")
+
+
+@app.callback(
+    Output("l2-replay-file", "options"),
+    Input("l2-replay-refresh", "n_clicks"),
+    Input("l2-mode-tabs", "value"),
+)
+def l2_replay_list_files(_n, mode):
+    if mode != "l2-replay" and ctx.triggered_id != "l2-replay-refresh":
+        return no_update
+    return list_recordings()
+
+
+def _l2_replay_status_text(feed: dict) -> html.Span:
+    sym = next(iter(feed.get("coins") or {}), "?")
+    i = int(feed.get("index", 0)) + 1
+    total = int(feed.get("total") or 0)
+    ts = (feed.get("coins") or {}).get(sym, {}).get("ts", "")
+    return html.Span(f"Replay {sym} · kadar {i}/{total} · {ts}", className="text-positive")
+
+
+@app.callback(
+    Output("l2-replay-slider", "max"),
+    Output("l2-replay-slider", "value"),
+    Output("l2-replay-slider", "disabled"),
+    Output("l2-widgets", "children", allow_duplicate=True),
+    Output("l2-feed-store", "data", allow_duplicate=True),
+    Output("l2-replay-status", "children"),
+    Output("l2-replay-meta", "data", allow_duplicate=True),
+    Output("l2-interval", "disabled", allow_duplicate=True),
+    Output("l2-replay-interval", "disabled", allow_duplicate=True),
+    Input("l2-replay-load", "n_clicks"),
+    State("l2-replay-file", "value"),
+    prevent_initial_call=True,
+)
+def l2_replay_load(_n, filename):
+    if not filename:
+        return (
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            html.Span("Odaberi JSONL datoteku.", className="text-negative"),
+            no_update,
+            no_update,
+            no_update,
+        )
+    get_manager().stop()
+    try:
+        meta = get_replay().load_file(filename)
+        total = meta["total"]
+        sym = meta["symbol"]
+        feed = get_replay().feed_at(0)
+        return (
+            max(0, total - 1),
+            0,
+            False,
+            l2_widget_grid([sym]),
+            feed,
+            _l2_replay_status_text(feed),
+            {"playing": False, **meta},
+            True,
+            True,
+        )
+    except Exception as e:
+        return (
+            no_update,
+            no_update,
+            True,
+            no_update,
+            no_update,
+            html.Span(str(e), className="text-negative"),
+            {"playing": False},
+            no_update,
+            no_update,
+        )
+
+
+@app.callback(
+    Output("l2-feed-store", "data", allow_duplicate=True),
+    Output("l2-replay-status", "children", allow_duplicate=True),
+    Input("l2-replay-slider", "value"),
+    State("l2-replay-meta", "data"),
+    prevent_initial_call=True,
+)
+def l2_replay_scrub(index, meta):
+    if not meta or not get_replay().loaded:
+        return no_update, no_update
+    feed = get_replay().feed_at(index or 0)
+    return feed, _l2_replay_status_text(feed)
+
+
+@app.callback(
+    Output("l2-replay-interval", "disabled", allow_duplicate=True),
+    Output("l2-replay-meta", "data", allow_duplicate=True),
+    Output("l2-interval", "disabled", allow_duplicate=True),
+    Input("l2-replay-play", "n_clicks"),
+    Input("l2-replay-pause", "n_clicks"),
+    State("l2-replay-meta", "data"),
+    prevent_initial_call=True,
+)
+def l2_replay_transport(play, pause, meta):
+    meta = dict(meta or {})
+    if ctx.triggered_id == "l2-replay-pause":
+        meta["playing"] = False
+        return True, meta, no_update
+    if not get_replay().loaded:
+        return True, meta, no_update
+    get_manager().stop()
+    meta["playing"] = True
+    return False, meta, True
+
+
+@app.callback(
+    Output("l2-replay-slider", "value", allow_duplicate=True),
+    Output("l2-feed-store", "data", allow_duplicate=True),
+    Output("l2-replay-status", "children", allow_duplicate=True),
+    Input("l2-replay-interval", "n_intervals"),
+    State("l2-replay-slider", "value"),
+    State("l2-replay-slider", "max"),
+    State("l2-replay-meta", "data"),
+    prevent_initial_call=True,
+)
+def l2_replay_tick(_n, index, max_i, meta):
+    if not meta or not meta.get("playing") or not get_replay().loaded:
+        return no_update, no_update, no_update
+    max_i = int(max_i or 0)
+    next_i = int(index or 0) + 1
+    if next_i > max_i:
+        next_i = 0
+    feed = get_replay().feed_at(next_i)
+    return next_i, feed, _l2_replay_status_text(feed)
+
+
+@app.callback(
+    Output("l2-feed-store", "data"),
+    Input("l2-interval", "n_intervals"),
+    State("l2-interval", "disabled"),
+    prevent_initial_call=True,
+)
+def l2_poll(_n, disabled):
+    if disabled:
+        return no_update
+    return get_manager().get_feed()
 
 
 @app.callback(
@@ -1163,6 +1613,62 @@ def run_backtest_cb(n, strategy, ticker, days, tf, cash, risk):
         return equity_figure(stats, df, strategy_cls), stats_cards(stats)
     except Exception as e:
         return empty_fig(str(e)), html.Span(str(e), className="text-negative")
+
+
+def _mx_detail_value(ticker, timeframe, family, strategy) -> str:
+    return f"{ticker}|{timeframe}|{family}|{strategy}"
+
+
+@app.callback(
+    Output("bt-mx-store", "data"),
+    Output("bt-mx-status", "children"),
+    Output("bt-mx-heatmap", "figure"),
+    Output("bt-mx-bars", "figure"),
+    Output("bt-mx-detail", "options"),
+    Input("bt-mx-run", "n_clicks"),
+    State("bt-mx-tf", "value"),
+    prevent_initial_call=True,
+)
+def run_indicator_matrix_cb(n, tfs):
+    if not n:
+        return (no_update,) * 5
+    try:
+        tf_tuple = tuple(tfs or ["5min", "1d"])
+        matrix = run_matrix(timeframes=tf_tuple)
+        records = matrix.astype(object).where(matrix.notnull(), None).to_dict(orient="records")
+        opts = []
+        for r in matrix.itertuples(index=False):
+            if int(r.trades or 0) <= 0:
+                continue
+            opts.append({
+                "label": f"{r.ticker} · {r.timeframe} · {r.obitelj} — {r.strategija}",
+                "value": _mx_detail_value(r.ticker, r.timeframe, r.obitelj, r.strategija),
+            })
+        opts.sort(key=lambda x: x["label"])
+        n_ok = matrix["trades"].fillna(0).gt(0).sum()
+        status = html.Span(
+            f"Gotovo: {len(matrix)} kombinacija, {n_ok} s barem jednom trgovinom.",
+            className="text-positive",
+        )
+        return records, status, heatmap_figure(matrix), summary_bars_figure(matrix), opts
+    except Exception as e:
+        return [], html.Span(str(e), className="text-negative"), empty_fig(str(e)), empty_fig(""), []
+
+
+@app.callback(
+    Output("bt-mx-detail-chart", "figure"),
+    Input("bt-mx-detail", "value"),
+    prevent_initial_call=True,
+)
+def indicator_matrix_detail_cb(value):
+    if not value:
+        return empty_fig("Odaberi kombinaciju iz liste.")
+    try:
+        ticker, timeframe, family, strategy = value.split("|", 3)
+        stats, df, scls = run_single(ticker, timeframe, family, strategy)
+        return detail_equity_figure(stats, df, scls)
+    except Exception as e:
+        return empty_fig(str(e))
 
 
 @app.callback(
@@ -1482,6 +1988,62 @@ def sync_trades_from_json(tab):
     ticker = MARKET["ticker"] if MARKET is not None else None
     return _trade_refresh(df5, ticker)
 
+
+clientside_callback(
+    """function(feed) {
+        if (!feed || !window.echarts) return window.dash_clientside.no_update;
+        const coins = feed.coins || {};
+        const keys = Object.keys(coins);
+        for (let i = 0; i < keys.length; i++) {
+            const sym = keys[i];
+            const data = coins[sym];
+            const sid = sym.replace(/[^\\w]+/g, '_').replace(/^_|_$/g, '');
+            const mount = document.getElementById('l2-chart-' + sid);
+            if (!mount || !data.chart) continue;
+            let chart = mount._echartsInstance;
+            if (!chart) {
+                chart = echarts.init(mount, null, {renderer: 'canvas'});
+                mount._echartsInstance = chart;
+            }
+            chart.setOption(data.chart, true);
+            const cmount = document.getElementById('l2-candle-' + sid);
+            if (cmount && data.candles_chart) {
+                let candle = cmount._echartsInstance;
+                if (!candle) {
+                    candle = echarts.init(cmount, null, {renderer: 'canvas'});
+                    cmount._echartsInstance = candle;
+                }
+                candle.setOption(data.candles_chart, true);
+            }
+            const book = document.getElementById('l2-book-' + sid);
+            if (book && data.book_rows && data.book_rows.length) {
+                const fmt = (x) => x == null ? '' : (x >= 1000 ? x.toFixed(2) : x >= 1 ? x.toFixed(4) : x.toPrecision(4));
+                const sz = (x) => x == null ? '' : x.toLocaleString(undefined, {maximumFractionDigits: 4});
+                let h = '<table class="l2-book"><thead><tr><th>Size</th><th>Bid</th><th></th><th>Ask</th><th>Size</th></tr></thead><tbody>';
+                for (let j = 0; j < data.book_rows.length; j++) {
+                    const r = data.book_rows[j];
+                    const hi = j === 0 ? ' class="l2-book__inside"' : '';
+                    h += '<tr' + hi + '><td class="bid-sz">' + sz(r.bid_sz) + '</td><td class="bid-px">' + fmt(r.bid_p) +
+                        '</td><td class="l2-book__sep"></td><td class="ask-px">' + fmt(r.ask_p) +
+                        '</td><td class="ask-sz">' + sz(r.ask_sz) + '</td></tr>';
+                }
+                h += '</tbody></table>';
+                book.innerHTML = h;
+            }
+        }
+        if (keys.length && !window._l2ResizeBound) {
+            window._l2ResizeBound = true;
+            window.addEventListener('resize', function() {
+                document.querySelectorAll('.l2-chart-mount, .l2-candle-mount').forEach(function(el) {
+                    if (el._echartsInstance) el._echartsInstance.resize();
+                });
+            });
+        }
+        return Date.now();
+    }""",
+    Output("l2-render-tick", "data"),
+    Input("l2-feed-store", "data"),
+)
 
 clientside_callback(
     """function(rd) {

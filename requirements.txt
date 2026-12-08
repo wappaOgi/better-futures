@@ -7,3 +7,4 @@ openrouter>=1.3.84
 hurst
 scikit-learn
 matplotlib
+ccxt

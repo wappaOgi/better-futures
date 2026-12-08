@@ -5,5 +5,6 @@ __pycache__/
 trades.json
 bank.json
 market_movers.json
+backtesting/level2/data/*.jsonl
 .DS_Store
 openrouter.env
