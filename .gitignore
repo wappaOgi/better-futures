@@ -10,5 +10,6 @@ backtesting/mean_reversion/data/*.csv
 backtesting/mean_reversion/data/report.html
 backtesting/mean_reversion/data/report_walk_forward.html
 backtesting/mean_reversion/data/reports/
+backtesting/mean_reversion/live/data/
 .DS_Store
 openrouter.env
